@@ -1,0 +1,100 @@
+<?php
+
+return [
+    /*
+     | 3x-ui 面板 API 超时（秒）。
+     |
+     | 跨境节点（HK 实测 RTT 699~903ms，间歇 TLS 卡死 10s+）下，原先写死的 2 秒
+     | connect_timeout 会让节点初始化批量失败、流量同步误报，故全部改为可 env 覆盖。
+     | 仅调超时，不动重试与并发行为。
+     */
+
+    // 常规 API 请求总超时（ThreeXUiClient 构造 Guzzle 客户端时的默认值）
+    'api_timeout' => (float) env('PANEL_API_TIMEOUT', 15),
+
+    // 常规 API 请求连接超时
+    'connect_timeout' => (float) env('PANEL_CONNECT_TIMEOUT', 5),
+
+    // 健康检查（/panel/api/server/status）总超时
+    'healthcheck_timeout' => (float) env('PANEL_HEALTHCHECK_TIMEOUT', 8),
+
+    // 健康检查连接超时
+    'healthcheck_connect_timeout' => (float) env('PANEL_HEALTHCHECK_CONNECT_TIMEOUT', 5),
+
+    // 健康检查并发数：同时探测的节点数上限（同进程 Guzzle 并发，默认 10）
+    'healthcheck_concurrency' => (int) env('PANEL_HEALTHCHECK_CONCURRENCY', 10),
+
+    /*
+     | cookie 模式登录态缓存（秒）。
+     |
+     | 未配 api_key 的节点每次操作都要先 POST /login + GET /csrf-token；Web 请求与队列
+     | Job 是两个进程，各自的实例内标记救不了对方，于是同一个面板会被反复登录。
+     | 这里把登录后的 cookie + csrf token 按「面板指纹」缓存起来跨进程共用，
+     | TTL 内同一个面板只登录一次。设为 0 表示关闭缓存（回退为每次登录）。
+     */
+    'auth_cache_ttl' => (int) env('PANEL_AUTH_CACHE_TTL', 300),
+
+    /*
+     | 登录 / 取 CSRF 的独立超时（秒）。
+     |
+     | 这两个请求是为了「拿到业务请求的门票」，不该继承业务请求 15 秒的上限：
+     | 面板不可达时应尽快失败并给出人话提示，而不是把 15 秒耗在一个登录上。
+     */
+    'login_timeout' => (float) env('PANEL_LOGIN_TIMEOUT', 5),
+    'login_connect_timeout' => (float) env('PANEL_LOGIN_CONNECT_TIMEOUT', 5),
+    'csrf_timeout' => (float) env('PANEL_CSRF_TIMEOUT', 2),
+    'csrf_connect_timeout' => (float) env('PANEL_CSRF_CONNECT_TIMEOUT', 2),
+
+    /*
+     | 节点类 Job（NodeInboundScanJob / NodeInboundSyncJob / NodeClientsCleanupJob /
+     | NodeInitUserJob）投递到的队列名。
+     |
+     | **默认值必须是 'default'**，与引入本开关之前的行为逐字一致。
+     | 理由：Job 被派到一条没有任何 worker 监听的队列 = 任务永远不执行，日志页会一直停在
+     | pending，直到 async-task-timeout 把它判失败 —— 这比「节点任务和定时任务抢同一条队列」
+     | 严重得多，而且是静默的。所以队列名只能由部署侧显式打开：
+     | 在 .env 里设 PANEL_NODE_OPS_QUEUE=node-ops，并另起一个 worker 监听该队列
+     | （php artisan queue:work --queue=node-ops ...），两边都到位才生效。
+     | 只改一边（改了 .env 没起 worker，或起了 worker 没改 .env）时，默认值保证不会把任务派丢。
+     */
+    'node_ops_queue' => env('PANEL_NODE_OPS_QUEUE') ?: 'default',
+
+    /*
+     | 用户端接口限流（防刷）。
+     |
+     | 这几个值管理员可以在后台「邮箱配置 → 安全限制」页自己调：改的是 SiteConfig 里的同名
+     | rate_* 键，**SiteConfig 有非空值就覆盖这里的默认值**；这里只是兜底（站点还没配置过、
+     | 配置被清空、或部署侧想用 env 一把锁死默认值）。任何一项 <= 0 都表示该项不限。
+     |
+     | 规则见 App\Services\RateGuardService（5 个用户端接口共用一个服务）。
+     */
+    'ratelimit' => [
+        // 同一邮箱两次收验证码的最小间隔（秒）
+        'rate_code_interval'       => (int) env('PANEL_RATE_CODE_INTERVAL', 60),
+        // 同一邮箱 24 小时内最多收验证码（次）
+        'rate_code_per_day'        => (int) env('PANEL_RATE_CODE_PER_DAY', 10),
+        // 同一 IP 每小时最多请求发码接口（次，两个发码接口合计）
+        'rate_code_ip_hourly'      => (int) env('PANEL_RATE_CODE_IP_HOURLY', 20),
+        // 同一邮箱+IP 验证码最多试错（次）
+        'rate_verify_max_attempts' => (int) env('PANEL_RATE_VERIFY_MAX_ATTEMPTS', 10),
+        // 试错超限后锁定（秒）
+        'rate_verify_lock_seconds' => (int) env('PANEL_RATE_VERIFY_LOCK_SECONDS', 300),
+        // 邮箱密码登录失败（次）触发锁定
+        'rate_login_max_attempts'  => (int) env('PANEL_RATE_LOGIN_MAX_ATTEMPTS', 5),
+        // 登录锁定时长（秒）
+        'rate_login_lock_seconds'  => (int) env('PANEL_RATE_LOGIN_LOCK_SECONDS', 300),
+        // 同一 IP 每小时最多注册（个）
+        'rate_register_ip_hourly'  => (int) env('PANEL_RATE_REGISTER_IP_HOURLY', 10),
+
+        // 邀请码/优惠码校验：单用户每分钟请求上限
+        'rate_discount_per_minute'      => (int) env('PANEL_RATE_DISCOUNT_PER_MINUTE', 10),
+        // 邀请码/优惠码校验：单用户每日失败上限
+        'rate_discount_fail_per_day'    => (int) env('PANEL_RATE_DISCOUNT_FAIL_PER_DAY', 50),
+        // 邀请码/优惠码校验：单 IP 每小时失败上限
+        'rate_discount_ip_fail_hourly'  => (int) env('PANEL_RATE_DISCOUNT_IP_FAIL_HOURLY', 100),
+        // 连续失败多少次触发锁定
+        'rate_discount_max_attempts'    => (int) env('PANEL_RATE_DISCOUNT_MAX_ATTEMPTS', 10),
+        // 锁定时长（秒）
+        'rate_discount_lock_seconds'    => (int) env('PANEL_RATE_DISCOUNT_LOCK_SECONDS', 900),
+    ],
+];

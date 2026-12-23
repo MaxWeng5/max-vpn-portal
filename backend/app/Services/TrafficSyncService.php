@@ -1,0 +1,299 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\Node;
+use App\Models\TrafficSnapshot;
+use App\Models\User;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+
+/**
+ * 流量增量计算（M7.4~M7.6 + 套餐适配）。
+ * 增量 = (up+down) - 上次 (upload+download)；
+ * 若 3x-ui 侧流量被重置（now < last）→ delta = now（重新计起）。
+ * 幂等：以最新 snapshot 为基准，重跑不重复扣。
+ *
+ * 周期套餐用户：同时累加 traffic_used 和 monthly_traffic_used。
+ * 其他用户：只累加 traffic_used。
+ */
+class TrafficSyncService
+{
+    /**
+     * 兼容原有调用方；远程同步应使用 syncUserNodeFromSource()，
+     * 确保远程读取和数据库提交处于同一个节点锁内。
+     */
+    public function syncUserNode(User $user, Node $node, ?array $traffic): void
+    {
+        if ($traffic === null) {
+            return;
+        }
+
+        $this->syncUserNodeFromSource($user, $node, fn () => $traffic);
+    }
+
+    /**
+     * 在节点锁内读取远程单用户流量并提交，避免旧采样晚于新采样写入。
+     *
+     * @param callable(): ?array $source
+     * @return array{acquired: bool, updated: bool}
+     */
+    public function syncUserNodeFromSource(User $user, Node $node, callable $source): array
+    {
+        $lock = Cache::lock($this->lockName($node), 120);
+        if (!$lock->get()) {
+            return ['acquired' => false, 'updated' => false];
+        }
+
+        try {
+            $traffic = $source();
+            if ($traffic === null) {
+                return ['acquired' => true, 'updated' => false];
+            }
+
+            DB::transaction(fn () => $this->syncUserNodeUnlocked($user, $node, $traffic));
+            app(FriendBudgetService::class)->reconcile();
+
+            return ['acquired' => true, 'updated' => true];
+        } finally {
+            $lock->release();
+        }
+    }
+
+    private function syncUserNodeUnlocked(User $user, Node $node, array $traffic): void
+    {
+        $nowUp = (int) ($traffic['up'] ?? 0);
+        $nowDown = (int) ($traffic['down'] ?? 0);
+        $nowTotal = $nowUp + $nowDown;
+
+        /** @var TrafficSnapshot|null $last */
+        $last = TrafficSnapshot::where('user_id', $user->id)
+            ->where('node_id', $node->id)
+            ->latest('id')
+            ->first();
+
+        if ($last === null) {
+            $delta = $nowTotal; // 首次同步：记为基准，不回溯全部历史
+        } else {
+            $lastTotal = (int) $last->upload + (int) $last->download;
+            // 3x-ui 侧重置或 client 重建 → now < last，重新计起
+            $delta = $nowTotal < $lastTotal ? $nowTotal : ($nowTotal - $lastTotal);
+        }
+
+        if ($delta > 0) {
+            app(FriendBudgetService::class)->recordDelta($delta);
+            $user->increment('traffic_used', $delta);
+            // 周期套餐：同时累加当月流量
+            if ($user->isPeriodPlan()) {
+                $user->increment('monthly_traffic_used', $delta);
+            }
+        }
+
+        // upsert：存在则更新，不存在则插入
+        TrafficSnapshot::updateOrCreate(
+            ['user_id' => $user->id, 'node_id' => $node->id],
+            ['upload' => $nowUp, 'download' => $nowDown],
+        );
+    }
+
+    // ===== 批量同步方法（性能优化） =====
+
+    /**
+     * 从 clientEmail（ch_user_{id}）解析出 userId。
+     * 返回 [clientEmail => userId, ...]
+     */
+    private function parseUserIds(array $clientEmails): array
+    {
+        $map = [];
+        foreach ($clientEmails as $email) {
+            if (preg_match('/^ch_user_(\d+)$/', $email, $m)) {
+                $map[$email] = (int) $m[1];
+            }
+        }
+        return $map;
+    }
+
+    /**
+     * 批量同步单节点所有用户流量。
+     *
+     * @param Node $node 节点
+     * @param array $clientStats [clientEmail => ['up'=>int, 'down'=>int], ...]
+     * @return array ['deltaMap' => [userId => deltaBytes], 'snapshotData' => [...]]
+     */
+    public function syncNodeBatch(Node $node, array $clientStats): array
+    {
+        if (empty($clientStats)) {
+            return ['deltaMap' => [], 'snapshotData' => []];
+        }
+
+        // 1. 从 clientEmail 解析 userId
+        $emailToUserId = $this->parseUserIds(array_keys($clientStats));
+        if (empty($emailToUserId)) {
+            return ['deltaMap' => [], 'snapshotData' => []];
+        }
+
+        $userIds = array_values($emailToUserId);
+
+        // 2. 批量查所有相关用户的最新快照
+        $latestSnapshots = TrafficSnapshot::where('node_id', $node->id)
+            ->whereIn('user_id', $userIds)
+            ->orderByDesc('id')
+            ->get()
+            ->keyBy('user_id');
+
+        // Count every locally owned user, including disabled accounts or removed plans.
+        $users = User::whereIn('id', $userIds)
+            ->with('plan')
+            ->get()
+            ->keyBy('id');
+
+        // 4. 计算增量
+        $deltaMap = [];
+        $snapshotData = [];
+        $now = now();
+
+        foreach ($emailToUserId as $email => $userId) {
+            if (!isset($clientStats[$email])) continue;
+            if (!isset($users[$userId])) continue; // Ignore clients not owned by this database.
+
+            $stat = $clientStats[$email];
+            $nowUp = $stat['up'];
+            $nowDown = $stat['down'];
+            $nowTotal = $nowUp + $nowDown;
+
+            $last = $latestSnapshots->get($userId);
+            if ($last === null) {
+                $delta = $nowTotal; // 首次同步
+            } else {
+                $lastTotal = (int) $last->upload + (int) $last->download;
+                // 3x-ui 侧重置或 client 重建 → now < last，重新计起
+                $delta = $nowTotal < $lastTotal ? $nowTotal : ($nowTotal - $lastTotal);
+            }
+
+            if ($delta > 0) {
+                $deltaMap[$userId] = $delta;
+            }
+
+            $snapshotData[] = [
+                'user_id' => $userId,
+                'node_id' => $node->id,
+                'upload' => $nowUp,
+                'download' => $nowDown,
+                'updated_at' => $now,
+            ];
+        }
+
+        return ['deltaMap' => $deltaMap, 'snapshotData' => $snapshotData];
+    }
+
+
+    /**
+     * 在节点锁内读取远程批量流量并原子提交，保证采样顺序与快照顺序一致。
+     *
+     * @param callable(): array $source
+     * @return array{acquired: bool, deltaMap: array, snapshotData: array}
+     */
+    public function syncNodeFromSource(Node $node, callable $source): array
+    {
+        $empty = ['acquired' => false, 'deltaMap' => [], 'snapshotData' => []];
+        $lock = Cache::lock($this->lockName($node), 120);
+        if (!$lock->get()) {
+            return $empty;
+        }
+
+        try {
+            $result = $this->commitNodeStats($node, $source());
+            app(FriendBudgetService::class)->reconcile();
+            return $result;
+        } finally {
+            $lock->release();
+        }
+    }
+
+    private function commitNodeStats(Node $node, array $clientStats): array
+    {
+        return DB::transaction(function () use ($node, $clientStats) {
+            $result = $this->syncNodeBatch($node, $clientStats);
+            $this->upsertSnapshots($result['snapshotData']);
+            $this->applyDeltas($result['deltaMap']);
+            app(FriendBudgetService::class)->recordDelta((int) array_sum($result['deltaMap']));
+
+            return ['acquired' => true] + $result;
+        });
+    }
+
+    private function lockName(Node $node): string
+    {
+        return "traffic-sync:node:{$node->id}";
+    }
+
+    /**
+     * 批量 upsert 快照（每 user+node 只保留1条）。
+     * 需要 traffic_snapshots 表有 UNIQUE(user_id, node_id) 索引。
+     *
+     * @param array $snapshots 待写入的快照数据
+     */
+    public function upsertSnapshots(array $snapshots): void
+    {
+        if (empty($snapshots)) return;
+
+        // Query builder emits the correct atomic upsert for MySQL and SQLite tests.
+        foreach (array_chunk($snapshots, 500) as $chunk) {
+            $rows = array_map(fn ($row) => $row + ['created_at' => now()], $chunk);
+            DB::table('traffic_snapshots')->upsert($rows, ['user_id', 'node_id'], ['upload', 'download', 'updated_at']);
+        }
+    }
+
+    /**
+     * 批量更新用户流量使用量。
+     * @param array $deltaMap [userId => deltaBytes]
+     */
+    public function applyDeltas(array $deltaMap): void
+    {
+        if (empty($deltaMap)) return;
+
+        // 预加载周期套餐用户ID集合
+        $allUserIds = array_keys($deltaMap);
+        $periodUserIds = User::whereIn('id', $allUserIds)
+            ->whereHas('plan', fn($q) => $q->where('type', 'period'))
+            ->pluck('id')
+            ->flip(); // [id => 0, ...] 用于快速 in_array
+
+        // 分批处理，每批500条
+        foreach (array_chunk($deltaMap, 500, true) as $chunk) {
+            $ids = array_keys($chunk);
+
+            // 批量更新 traffic_used
+            $caseParts = [];
+            $params = [];
+            foreach ($chunk as $userId => $delta) {
+                $caseParts[] = 'WHEN ? THEN ?';
+                $params[] = $userId;
+                $params[] = $delta;
+            }
+            $caseSql = implode(' ', $caseParts);
+            $placeholders = implode(',', array_fill(0, count($ids), '?'));
+
+            $sql = "UPDATE users SET traffic_used = traffic_used + CASE id {$caseSql} END WHERE id IN ({$placeholders})";
+            \DB::update($sql, array_merge($params, $ids));
+
+            // 周期套餐用户同时更新 monthly_traffic_used
+            $periodChunk = array_filter($chunk, fn($uid) => isset($periodUserIds[$uid]), ARRAY_FILTER_USE_KEY);
+            if (!empty($periodChunk)) {
+                $caseParts2 = [];
+                $params2 = [];
+                foreach ($periodChunk as $userId => $delta) {
+                    $caseParts2[] = 'WHEN ? THEN ?';
+                    $params2[] = $userId;
+                    $params2[] = $delta;
+                }
+                $caseSql2 = implode(' ', $caseParts2);
+                $ids2 = array_keys($periodChunk);
+                $placeholders2 = implode(',', array_fill(0, count($ids2), '?'));
+
+                $sql2 = "UPDATE users SET monthly_traffic_used = monthly_traffic_used + CASE id {$caseSql2} END WHERE id IN ({$placeholders2})";
+                \DB::update($sql2, array_merge($params2, $ids2));
+            }
+        }
+    }
+}

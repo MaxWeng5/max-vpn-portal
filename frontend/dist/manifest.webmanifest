@@ -1,0 +1,13 @@
+{
+  "name": "Max VPN · 私人网络",
+  "short_name": "Max VPN",
+  "description": "受邀朋友的私人网络门户",
+  "start_url": "/login",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#07151d",
+  "theme_color": "#07151d",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

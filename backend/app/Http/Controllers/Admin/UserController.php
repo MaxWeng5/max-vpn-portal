@@ -1,0 +1,255 @@
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Drivers\NodeDriverFactory;
+use App\Http\Controllers\Controller;
+use App\Models\AccessToken;
+use App\Models\Node;
+use App\Models\Plan;
+use App\Models\User;
+use App\Services\BanService;
+use App\Services\ProtocolSwitchService;
+use App\Services\UserAdminService;
+use App\Traits\ApiResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+
+/**
+ * Admin 用户管理（M3.2~M3.5 + M10.4 + 套餐联动）。
+ * GET/POST/PUT/DELETE /admin/users
+ * POST /admin/users/{id}/reset-traffic
+ * POST /admin/users/{id}/protocol  → 切换协议
+ * POST /admin/users/{id}/renew     → 总量套餐续费
+ */
+class UserController extends Controller
+{
+    use ApiResponse;
+
+    public function __construct(
+        private UserAdminService $service,
+        private ProtocolSwitchService $protocolService,
+        private BanService $banService,
+        private NodeDriverFactory $driverFactory,
+    ) {
+    }
+
+    public function index(): \Illuminate\Http\JsonResponse
+    {
+        $users = User::with('plan')->orderByDesc('id')->get();
+
+        return $this->success($users->map(fn (User $u) => $this->present($u))->values());
+    }
+
+    public function show(User $user): \Illuminate\Http\JsonResponse
+    {
+        $user->load('plan');
+
+        return $this->success($this->present($user, true));
+    }
+
+    public function store(Request $request): \Illuminate\Http\JsonResponse
+    {
+        $data = $this->validateUser($request);
+
+        $user = $this->service->create($data);
+
+        return $this->success($this->present($user->load('plan'), true), '创建成功');
+    }
+
+    public function update(Request $request, User $user): \Illuminate\Http\JsonResponse
+    {
+        $data = $this->validateUser($request, $user);
+
+        $oldPlanId = $user->plan_id;
+        $newPlanId = array_key_exists('plan_id', $data) ? $data['plan_id'] : $user->plan_id;
+
+        $user->forceFill([
+            'email' => $data['email'] ?? $user->email,
+            'protocol' => $data['protocol'] ?? $user->protocol,
+            'plan_id' => $newPlanId,
+            'traffic_limit' => isset($data['traffic_limit']) ? (int) $data['traffic_limit'] : $user->traffic_limit,
+            'traffic_used' => isset($data['traffic_used']) ? (int) $data['traffic_used'] : $user->traffic_used,
+            'monthly_traffic_used' => isset($data['monthly_traffic_used']) ? (int) $data['monthly_traffic_used'] : $user->monthly_traffic_used,
+            'monthly_traffic_limit' => isset($data['monthly_traffic_limit']) ? (int) $data['monthly_traffic_limit'] : $user->monthly_traffic_limit,
+            'expired_at' => array_key_exists('expired_at', $data) ? $data['expired_at'] : $user->expired_at,
+            'enabled' => isset($data['enabled']) ? (bool) $data['enabled'] : $user->enabled,
+        ])->save();
+
+        // 切换套餐时：重新计算流量/到期 + 同步 3x-ui client
+        if ($newPlanId !== $oldPlanId) {
+            $user->load('plan');
+            $this->service->applyPlan($user);
+            $this->service->provisionClient($user);
+        }
+
+        // 手动改 enabled 时：同步到 3x-ui 节点
+        if (isset($data['enabled']) && $newPlanId === $oldPlanId) {
+            $this->banService->toggleClient($user, (bool) $data['enabled']);
+        }
+
+        return $this->success($this->present($user->load('plan'), true), '更新成功');
+    }
+
+    public function destroy(User $user): \Illuminate\Http\JsonResponse
+    {
+        // 3x-ui 按 email 全量删除 client（包含所有入站挂载）
+        $email = $user->clientEmail();
+        Node::each(function (Node $node) use ($email) {
+            try {
+                $this->driverFactory->make($node)->deleteClient($email);
+            } catch (\Throwable) {
+                // 节点离线、client 已删除或不存在时忽略
+            }
+        });
+
+        $user->delete();
+
+        return $this->success(null, '已删除');
+    }
+
+    public function resetTraffic(User $user): \Illuminate\Http\JsonResponse
+    {
+        $this->service->resetTraffic($user);
+
+        return $this->success($this->present($user->fresh()->load('plan'), true), '流量已重置');
+    }
+
+    /** Approving a registration is the only path that creates a pending user's node client. */
+    public function approve(Request $request, User $user): \Illuminate\Http\JsonResponse
+    {
+        $data = $request->validate([
+            'plan_id' => ['required', 'integer', 'exists:plans,id'],
+        ]);
+
+        if ($user->isApproved()) {
+            return $this->error('该账号已开通', 409);
+        }
+
+        $user->forceFill([
+            'approval_status' => 'approved',
+            'plan_id' => $data['plan_id'],
+            'enabled' => true,
+        ])->save();
+
+        $user->load('plan');
+        $this->service->applyPlan($user);
+        $confirmed = $this->service->provisionClient($user);
+
+        return $this->success($this->present($user->fresh()->load('plan'), true),
+            $confirmed ? '账号已开通' : '审核已通过，节点配置待确认');
+    }
+
+    public function retryProvision(User $user): \Illuminate\Http\JsonResponse
+    {
+        if (!$user->isApproved() || !$user->plan_id) {
+            return $this->error('请先审核并分配套餐', 400);
+        }
+        $confirmed = $this->service->provisionClient($user);
+        return $this->success($this->present($user->fresh()->load('plan'), true),
+            $confirmed ? '节点配置已确认' : '节点仍未确认，请检查朋友服务节点');
+    }
+
+    /** Rejecting a pending registration leaves it without a node client or usable login. */
+    public function reject(User $user): \Illuminate\Http\JsonResponse
+    {
+        if ($user->isApproved()) {
+            return $this->error('已开通账号请使用禁用功能处理', 409);
+        }
+
+        $user->forceFill([
+            'approval_status' => 'rejected',
+            'enabled' => false,
+        ])->save();
+        AccessToken::where('user_id', $user->id)->delete();
+
+        return $this->success($this->present($user->fresh()->load('plan'), true), '申请已拒绝');
+    }
+
+    /** 管理员重置用户密码：改密 + 作废该用户全部登录态。 */
+    public function resetPassword(Request $request, User $user): \Illuminate\Http\JsonResponse
+    {
+        $data = $request->validate([
+            'password' => ['required', 'string', 'min:6'],
+        ]);
+
+        $user->forceFill(['password' => Hash::make($data['password'])])->save();
+
+        AccessToken::where('user_id', $user->id)->delete();
+
+        return $this->success(null, '密码已重置');
+    }
+
+    /** 总量套餐续费：重置总流量 + 重新启用。 */
+    public function renew(User $user): \Illuminate\Http\JsonResponse
+    {
+        if (!$user->isTotalPlan()) {
+            return $this->error('仅总量套餐支持续费', 400);
+        }
+
+        $this->service->renew($user);
+
+        return $this->success($this->present($user->fresh()->load('plan'), true), '续费成功');
+    }
+
+    /** M10.4 Admin 切换用户协议。 */
+    public function switchProtocol(Request $request, User $user): \Illuminate\Http\JsonResponse
+    {
+        $data = $request->validate([
+            'protocol' => ['required', 'in:vless,trojan'],
+        ]);
+
+        try {
+            $this->protocolService->switch($user, $data['protocol']);
+        } catch (\DomainException $e) {
+            return $this->error($e->getMessage(), 400);
+        } catch (\Throwable $e) {
+            report($e);
+            return $this->error('协议切换失败：' . $e->getMessage(), 500);
+        }
+
+        return $this->success($this->present($user->fresh()->load('plan'), true), '切换成功');
+    }
+
+    private function validateUser(Request $request, ?User $user = null): array
+    {
+        $rules = [
+            'email' => ['nullable', 'email'],
+            'protocol' => ['sometimes', 'in:vless,trojan'],
+            'plan_id' => ['nullable', 'integer', 'exists:plans,id'],
+            'traffic_limit' => ['sometimes', 'integer', 'min:0'],
+            'traffic_used' => ['sometimes', 'integer', 'min:0'],
+            'monthly_traffic_used' => ['sometimes', 'integer', 'min:0'],
+            'monthly_traffic_limit' => ['sometimes', 'integer', 'min:0'],
+            'expired_at' => ['sometimes', 'nullable', 'date'],
+            'enabled' => ['sometimes', 'boolean'],
+        ];
+
+        return $request->validate($rules);
+    }
+
+    private function present(User $u, bool $full = false): array
+    {
+        return [
+            'id' => $u->id,
+            'email' => $u->email,
+            'token' => $full ? $u->token : null,
+            'uuid' => $full ? $u->uuid : null,
+            'protocol' => $u->protocol,
+            'plan_id' => $u->plan_id,
+            'plan_type' => $u->plan?->type,
+            'plan_name' => $u->plan?->name,
+            'plan_months' => $u->plan?->months,
+            'traffic_limit' => (int) $u->traffic_limit,
+            'traffic_used' => (int) $u->traffic_used,
+            'monthly_traffic_used' => (int) $u->monthly_traffic_used,
+            'monthly_traffic_limit' => (int) $u->monthly_traffic_limit,
+            'next_traffic_reset_at' => $u->next_traffic_reset_at?->toIso8601String(),
+            'expired_at' => $u->expired_at?->toIso8601String(),
+            'enabled' => (bool) $u->enabled,
+            'approval_status' => $u->approval_status,
+            'provisioned' => $u->provisioned_at !== null,
+            'created_at' => $u->created_at?->toIso8601String(),
+        ];
+    }
+}

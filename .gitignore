@@ -1,0 +1,13 @@
+/backend/vendor/
+/backend/.env
+**/.env
+**/.env.*
+!**/.env.example
+.DS_Store
+**/.DS_Store
+/backend/.phpunit.cache/
+/backend/bootstrap/cache/*.php
+/backend/storage/logs/*
+/backend/storage/framework/cache/data/*
+/frontend/node_modules/
+/.test-runtime/
